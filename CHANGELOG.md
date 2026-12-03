@@ -6,6 +6,8 @@ Several early minor releases changed public API without a major version bump. Th
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-02
+
 ### Added
 - `Property(tracking:rateLimit:)`: an optional `rateLimit` of `.immediate` (the default, unchanged behavior), `.debounce(_:)`, or `.throttle(_:)`, applied to the published value.
 - `Property(initial:tracking:mapLatest:rateLimit:)`, and `Property(tracking:mapLatest:rateLimit:)` for a `Property<T?>` that starts at `nil`. Inputs are read on the main actor, and the value is computed from them off the main actor. A new input cancels the in-flight transform, only the latest result is kept, and the rate limit applies to results.
@@ -113,7 +115,8 @@ Initial release.
 - `PersistentProperty`, with `InMemoryStorageEngine`, `FileStorageEngine`, `KeychainStorageEngine`, and `UserDefaultsStorageEngine`.
 - `AsyncDemuxer`, `ThrowingAsyncDemuxer`, `KeyedAsyncDemuxer`, and `ThrowingKeyedAsyncDemuxer`: share one in-flight execution among concurrent callers.
 
-[Unreleased]: https://github.com/jmfieldman/SwiftAsyncEx/compare/1.7.0...HEAD
+[Unreleased]: https://github.com/jmfieldman/SwiftAsyncEx/compare/1.8.0...HEAD
+[1.8.0]: https://github.com/jmfieldman/SwiftAsyncEx/compare/1.7.0...1.8.0
 [1.7.0]: https://github.com/jmfieldman/SwiftAsyncEx/compare/1.6.1...1.7.0
 [1.6.1]: https://github.com/jmfieldman/SwiftAsyncEx/compare/1.6.0...1.6.1
 [1.6.0]: https://github.com/jmfieldman/SwiftAsyncEx/compare/1.5.3...1.6.0
