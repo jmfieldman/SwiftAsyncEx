@@ -42,8 +42,8 @@ final class PropertyChainTests: XCTestCase {
 
     func testModifyPropagatesSynchronouslyLegacy() {
         let root = MutableProperty([1])
-        let count = Property(tracking: { root.value.count }, forceLegacyObservation: true)
-        let doubled = Property(tracking: { count.value * 2 }, forceLegacyObservation: true)
+        let count = makeProperty(legacy: true) { Property(tracking: { root.value.count }) }
+        let doubled = makeProperty(legacy: true) { Property(tracking: { count.value * 2 }) }
 
         root.modify { $0.append(2) }
 
@@ -65,11 +65,11 @@ final class PropertyChainTests: XCTestCase {
 
     func testChainFromForeignObservableNeedsOneHopLegacy() async throws {
         let root = ForeignBox()
-        let first = Property(tracking: { root.value }, forceLegacyObservation: true)
+        let first = makeProperty(legacy: true) { Property(tracking: { root.value }) }
         var chain = [first]
         for _ in 1..<Self.depth {
             let previous = chain[chain.count - 1]
-            chain.append(Property(tracking: { previous.value + 1 }, forceLegacyObservation: true))
+            chain.append(makeProperty(legacy: true) { Property(tracking: { previous.value + 1 }) })
         }
 
         root.value = 1
@@ -85,10 +85,10 @@ final class PropertyChainTests: XCTestCase {
     func testChainFromForeignObservableSettlesSynchronouslyDidSet() throws {
         try requireDidSet()
         let root = ForeignBox()
-        var chain = [Property(tracking: { root.value }, forceLegacyObservation: false)]
+        var chain = [makeProperty(legacy: false) { Property(tracking: { root.value }) }]
         for _ in 1..<Self.depth {
             let previous = chain[chain.count - 1]
-            chain.append(Property(tracking: { previous.value + 1 }, forceLegacyObservation: false))
+            chain.append(makeProperty(legacy: false) { Property(tracking: { previous.value + 1 }) })
         }
 
         root.value = 1
@@ -117,7 +117,7 @@ final class PropertyChainTests: XCTestCase {
         var previous: any PropertyProtocol<Int> = root
         for _ in 0..<depth {
             let source = previous
-            let next = Property(tracking: { source.value + 1 }, forceLegacyObservation: legacy)
+            let next = makeProperty(legacy: legacy) { Property(tracking: { source.value + 1 }) }
             chain.append(next)
             previous = next
         }
@@ -131,12 +131,14 @@ final class PropertyChainTests: XCTestCase {
 
     func testUnchangedLinkStopsPropagationLegacy() {
         let root = MutableProperty(1)
-        let isPositive = Property(tracking: { root.value > 0 }, forceLegacyObservation: true)
+        let isPositive = makeProperty(legacy: true) { Property(tracking: { root.value > 0 }) }
         var evaluations = 0
-        let label = Property(tracking: {
-            evaluations += 1
-            return isPositive.value ? "positive" : "non-positive"
-        }, forceLegacyObservation: true)
+        let label = makeProperty(legacy: true) {
+            Property(tracking: {
+                evaluations += 1
+                return isPositive.value ? "positive" : "non-positive"
+            })
+        }
         let baseline = evaluations
 
         root.value = 2
@@ -161,15 +163,17 @@ final class PropertyChainTests: XCTestCase {
 
     private func assertDiamondPublishesOnlySettledValue(legacy: Bool) {
         let root = MutableProperty(1)
-        let left = Property(tracking: { root.value * 2 }, forceLegacyObservation: legacy)
-        let right = Property(tracking: { root.value * 3 }, forceLegacyObservation: legacy)
-        let sum = Property(tracking: { left.value + right.value }, forceLegacyObservation: legacy)
+        let left = makeProperty(legacy: legacy) { Property(tracking: { root.value * 2 }) }
+        let right = makeProperty(legacy: legacy) { Property(tracking: { root.value * 3 }) }
+        let sum = makeProperty(legacy: legacy) { Property(tracking: { left.value + right.value }) }
         var published: [Int] = []
-        let probe = Property(tracking: { () -> Int in
-            let value = sum.value
-            if published.last != value { published.append(value) }
-            return value
-        }, forceLegacyObservation: legacy)
+        let probe = makeProperty(legacy: legacy) {
+            Property(tracking: { () -> Int in
+                let value = sum.value
+                if published.last != value { published.append(value) }
+                return value
+            })
+        }
 
         root.value = 10
 
@@ -198,8 +202,8 @@ final class PropertyChainTests: XCTestCase {
     private func assertMainWriteDuringPendingOffMainRefreshSettles(legacy: Bool) async throws {
         let offMain = LockedBox(0)
         let root = MutableProperty(0)
-        let first = Property(tracking: { root.value + offMain.value }, forceLegacyObservation: legacy)
-        let last = Property(tracking: { first.value * 10 }, forceLegacyObservation: legacy)
+        let first = makeProperty(legacy: legacy) { Property(tracking: { root.value + offMain.value }) }
+        let last = makeProperty(legacy: legacy) { Property(tracking: { first.value * 10 }) }
 
         // Write from a real background thread while the main thread waits, so
         // the refresh it queues can't run before the main-thread write.
@@ -246,10 +250,10 @@ final class PropertyChainTests: XCTestCase {
         from root: some PropertyProtocol<Int>,
         legacy: Bool
     ) -> [Property<Int>] {
-        var chain = [Property(tracking: { root.value }, forceLegacyObservation: legacy)]
+        var chain = [makeProperty(legacy: legacy) { Property(tracking: { root.value }) }]
         for _ in 1..<Self.depth {
             let previous = chain[chain.count - 1]
-            chain.append(Property(tracking: { previous.value + 1 }, forceLegacyObservation: legacy))
+            chain.append(makeProperty(legacy: legacy) { Property(tracking: { previous.value + 1 }) })
         }
         return chain
     }
@@ -263,6 +267,11 @@ final class PropertyChainTests: XCTestCase {
             written.signal()
         }.start()
         written.wait()
+    }
+
+    /// Build properties on the pre-OS 27 willSet path when `legacy` is true.
+    private func makeProperty<T>(legacy: Bool, _ build: () -> T) -> T {
+        PropertyTestOverrides.$forceLegacyObservation.withValue(legacy, operation: build)
     }
 
     private func requireDidSet() throws {

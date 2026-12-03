@@ -213,11 +213,46 @@ An `@Observable @MainActor` single-value box. Read and write through `.value`; u
 - `Property.constant(_:)` — fixed value, no pump.
 - `Property(mirroring:)` — wrap any `PropertyProtocol<T>` (a `MutableProperty`, `PersistentProperty`, or another `Property`) as a read-only handle. The common vending case.
 - `Property(tracking: { ... })` — derive a value from a closure that reads `@Observable` state. Updates when any state the closure reads changes. The general-purpose `map` / `combineLatest` / keyPath-projection constructor collapsed into one Observation-tracked closure.
+- `Property(tracking: { ... }, rateLimit: .debounce(.milliseconds(300)))` — the same, publishing at a limited rate. See below.
+- `Property(initial: T, tracking: { ... }, mapLatest: { ... })` — read inputs on the main actor, compute the value from them on a background thread. A form without `initial:` gives a `Property<T?>` that starts at `nil`. See below.
 - `Property(initial: T, from: seq)` — seed a value, then follow an `AsyncSequence<T>`. Bridges `AsyncChannel`, `AsyncStream`, `NotificationCenter.notifications(...)`, Combine's `.values`, and anything else that adopts `AsyncSequence`.
 
 On OS 27 and later, main-thread writes reach mirror- and tracking-mode properties synchronously, before the source's setter returns. On earlier versions, writes to this library's own types (`MutableProperty`, `PersistentProperty`, and `Property`) are synchronous in the same way. Writes to your own `@Observable` classes on earlier versions, and writes from off the main thread, are queued on the main actor and arrive shortly after. Either way, a chain of properties settles all at once: after the first link updates, the rest follow before control returns, so a 10-deep chain doesn't take 10 hops. Downstream refreshes run in order from a queue rather than nested inside each setter, so chain depth doesn't grow the stack, and a property fed by several changed inputs usually recomputes once instead of publishing a mix of new and old inputs. Observation stops when the `Property` deallocates.
 
 Tracking closures run more than once per change, so keep them cheap and free of side effects.
+
+#### Background computation and rate limiting
+
+A tracking closure runs on the main actor. When a derived value is expensive to compute, split the work: `tracking:` reads the inputs (cheap, on main), and `mapLatest:` computes the value from a copy of them on a background thread.
+
+```swift
+let results = Property(
+    initial: [],
+    tracking: { (query: search.value, items: catalog.value) },
+    mapLatest: { input in rank(input.items, matching: input.query) }
+)
+```
+
+Values move through a fixed pipeline:
+
+1. **Track inputs** on the main actor, as with `Property(tracking:)`. Inputs that are `Equatable` and unchanged are ignored.
+2. **`mapLatest`** runs off the main actor. A new input cancels the transform still running for the previous one, and only the result for the latest input continues. The inputs must be `Sendable`, and the transform can't read main-actor state.
+3. **`rateLimit`** applies to the results: `.immediate` (the default), `.debounce(interval)`, which publishes once results have stopped changing for `interval`, or `.throttle(interval)`, which publishes the first result immediately and then at most once per `interval`, always including the last one.
+4. **Publish** on the main actor. Properties downstream settle synchronously from there.
+
+`rateLimit:` also works without `mapLatest:`, in which case it limits the tracked value itself.
+
+A few things to keep in mind:
+
+- **Cancellation is cooperative.** A transform that never checks `Task.isCancelled` runs to completion even when its result is discarded, so rapid input changes can leave several running at once. Check for cancellation in long loops.
+- **Rate limits apply to output.** To limit how often the transform starts, for example one network request per pause in typing, debounce the inputs with a separate property:
+
+  ```swift
+  let query = Property(tracking: { search.text }, rateLimit: .debounce(.milliseconds(300)))
+  let results = Property(initial: [], tracking: { query.value }, mapLatest: { await api.search($0) })
+  ```
+- **Asynchronous links aren't synchronous.** A `mapLatest` or rate-limited property publishes later than the write that caused it, so the guarantee that a chain settles before the setter returns stops at that link. A property that combines it with a synchronous input can briefly publish a mix of new and old values.
+- **Deallocation cancels pending work.** In-flight transforms and pending rate-limit timers are cancelled when the `Property` deallocates.
 
 #### Observation contract
 

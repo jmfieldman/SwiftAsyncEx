@@ -27,9 +27,9 @@ private func trackedPropertyRead<Value>(
 /// The Property owns its refresh handler. Observation callbacks hold this
 /// box weakly, avoiding a source -> callback -> source retain cycle.
 private final class PropertyObservationHandler: @unchecked Sendable {
-    /// Use the willSet fallback even where didSet is available. Tests set
-    /// this to exercise the pre-OS 27 path.
-    let forceLegacyObservation: Bool
+    /// Use the willSet fallback even where didSet is available. Read from
+    /// `PropertyTestOverrides` when the Property is created.
+    let forceLegacyObservation = PropertyTestOverrides.forceLegacyObservation
 
     private let lock = NSLock()
     private var refresh: (@MainActor @Sendable () -> Void)?
@@ -39,10 +39,6 @@ private final class PropertyObservationHandler: @unchecked Sendable {
     /// re-arms it.
     private var taskRefreshQueued = false
     private var scopeRefreshQueued = false
-
-    init(forceLegacyObservation: Bool) {
-        self.forceLegacyObservation = forceLegacyObservation
-    }
 
     @MainActor
     func install(_ refresh: @escaping @MainActor @Sendable () -> Void) {
@@ -174,6 +170,11 @@ public final class Property<Value: Sendable>: PropertyProtocol {
     @ObservationIgnored
     private var observationHandler: PropertyObservationHandler?
 
+    /// The rate limiter and `mapLatest` stage, if any. Owned here so their
+    /// timers and tasks are cancelled when this Property deallocates.
+    @ObservationIgnored
+    private var pipeline: [AnyObject] = []
+
     // MARK: - Constant
 
     /// A `Property` whose value never changes. Spawns no pump task.
@@ -211,23 +212,90 @@ public final class Property<Value: Sendable>: PropertyProtocol {
     /// projection collapsed into one init. For derivations that *don't* need
     /// to be a separate handle, a computed property on a containing
     /// `@Observable` is strictly better.
-    public convenience init(tracking closure: @escaping @MainActor @Sendable () -> Value) {
-        self.init(tracking: closure, forceLegacyObservation: false)
-    }
-
-    /// `forceLegacyObservation` selects the pre-OS 27 willSet path even where
-    /// didSet is available, for tests.
-    init(
+    ///
+    /// `rateLimit` controls how often new values are published. With the
+    /// default, `.immediate`, main-thread changes propagate synchronously.
+    /// With `.debounce` or `.throttle`, published values arrive later on the
+    /// main actor, and properties downstream settle when they do.
+    public init(
         tracking closure: @escaping @MainActor @Sendable () -> Value,
-        forceLegacyObservation: Bool
+        rateLimit: PropertyRateLimit = .immediate
     ) {
-        let handler = PropertyObservationHandler(forceLegacyObservation: forceLegacyObservation)
+        let handler = PropertyObservationHandler()
         // Read again after arming: a write between the tracked read and the
         // observation being installed would otherwise go unnoticed.
         _ = trackedPropertyRead(closure, handler: handler)
         self.storage = closure()
         self.observationHandler = handler
-        installRefreshHandler(handler, read: closure)
+
+        let limiter = makeRateLimiter(rateLimit)
+        pipeline = [limiter]
+        installRefreshHandler(handler, read: closure) { [weak limiter] value in
+            limiter?.submit(value)
+        }
+    }
+
+    // MARK: - Track inputs, transform in the background
+
+    /// Derive a `Property` from an expensive computation, run off the main
+    /// actor.
+    ///
+    /// `tracking` reads the inputs on the main actor, the same way as
+    /// `init(tracking:rateLimit:)`, so keep it cheap: just the reads. Each
+    /// time the inputs change, `mapLatest` runs on a background thread with a
+    /// copy of them. A new input cancels the transform still running for the
+    /// previous one, and only the result for the latest input is published,
+    /// on the main actor. `rateLimit` then applies to those results.
+    ///
+    /// The Property holds `initial` until the first result arrives. Inputs
+    /// that are `Equatable` and unchanged don't start a new transform.
+    ///
+    /// Cancellation is cooperative: a transform that never checks
+    /// `Task.isCancelled` runs to completion even after its result is
+    /// discarded. Check it in long loops. To limit how often the transform
+    /// starts at all, for example one network request per pause in typing,
+    /// debounce the inputs with a separate Property:
+    ///
+    /// ```swift
+    /// let query = Property(tracking: { search.text }, rateLimit: .debounce(.milliseconds(300)))
+    /// let results = Property(initial: [], tracking: { query.value }, mapLatest: { await api.search($0) })
+    /// ```
+    public init<Input: Sendable>(
+        initial: Value,
+        tracking inputs: @escaping @MainActor @Sendable () -> Input,
+        mapLatest transform: @escaping @Sendable (Input) async -> Value,
+        rateLimit: PropertyRateLimit = .immediate
+    ) {
+        let handler = PropertyObservationHandler()
+        _ = trackedPropertyRead(inputs, handler: handler)
+        let firstInput = inputs()
+        self.storage = initial
+        self.observationHandler = handler
+
+        let limiter = makeRateLimiter(rateLimit)
+        let mapper = PropertyLatestMapper<Input, Value>(transform: transform)
+        mapper.deliver = { [weak limiter] output in limiter?.submit(output) }
+        pipeline = [limiter, mapper]
+
+        mapper.submit(firstInput)
+        installRefreshHandler(handler, read: inputs) { [weak mapper] input in
+            mapper?.submit(input)
+        }
+    }
+
+    /// Like `init(initial:tracking:mapLatest:rateLimit:)`, starting at `nil`
+    /// until the first result arrives.
+    public convenience init<Input: Sendable, Output: Sendable>(
+        tracking inputs: @escaping @MainActor @Sendable () -> Input,
+        mapLatest transform: @escaping @Sendable (Input) async -> Output,
+        rateLimit: PropertyRateLimit = .immediate
+    ) where Value == Output? {
+        self.init(
+            initial: nil,
+            tracking: inputs,
+            mapLatest: { input in await transform(input) },
+            rateLimit: rateLimit
+        )
     }
 
     // MARK: - Initial value + AsyncSequence
@@ -270,30 +338,38 @@ public final class Property<Value: Sendable>: PropertyProtocol {
 
     // MARK: - Observation refresh
 
-    private func installRefreshHandler(
-        _ handler: PropertyObservationHandler,
-        read: @escaping @MainActor @Sendable () -> Value
-    ) {
-        handler.install { [weak self, weak handler] in
-            guard let self, let handler else { return }
-            self.refreshAndRearm(using: handler, read: read)
-        }
+    private func makeRateLimiter(_ rateLimit: PropertyRateLimit) -> PropertyRateLimiter<Value> {
+        let limiter = PropertyRateLimiter(
+            policy: rateLimit,
+            scheduler: PropertyTestOverrides.scheduler ?? ContinuousPropertyScheduler(),
+            current: storage
+        )
+        limiter.publish = { [weak self] value in self?.publish(value) }
+        return limiter
     }
 
-    /// Install the next observation, then read and publish. Observation only
-    /// reports writes made after it is installed, so the read must come after:
-    /// any earlier write is seen by the read, and any later one fires again.
+    /// On each change: install the next observation, then read and pass the
+    /// result on. Observation only reports writes made after it is installed,
+    /// so the read must come after: any earlier write is seen by the read,
+    /// and any later one fires again.
     ///
     /// A write can be both, which is why equal values aren't published again.
     /// Values that aren't `Equatable` can't be compared, so a write from off
     /// the main thread can rarely publish twice. Main-thread writes can't
-    /// interleave with this method, so they always publish once.
-    private func refreshAndRearm(
-        using handler: PropertyObservationHandler,
-        read: @escaping @MainActor @Sendable () -> Value
+    /// interleave with this, so they always publish once.
+    private func installRefreshHandler<Input>(
+        _ handler: PropertyObservationHandler,
+        read: @escaping @MainActor @Sendable () -> Input,
+        onInput: @escaping @MainActor @Sendable (Input) -> Void
     ) {
-        _ = trackedPropertyRead(read, handler: handler)
-        let latest = read()
+        handler.install { [weak handler] in
+            guard let handler else { return }
+            _ = trackedPropertyRead(read, handler: handler)
+            onInput(read())
+        }
+    }
+
+    private func publish(_ latest: Value) {
         if !propertyValuesEqual(value, latest) {
             value = latest
         }
