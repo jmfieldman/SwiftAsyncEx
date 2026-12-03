@@ -22,11 +22,18 @@ import Observation
 public final class MutableProperty<Value: Sendable>: MutablePropertyProtocol {
     /// The current value. Reading registers Observation tracking; writing
     /// fires observers.
-    public var value: Value
+    public var value: Value {
+        get { storage }
+        set { PropertyCommitScope.perform { storage = newValue } }
+    }
+
+    /// Observation tracks this. Writes go through `value`, so they run inside
+    /// a commit scope and downstream properties can refresh synchronously.
+    private var storage: Value
 
     /// Construct a `MutableProperty` with an initial value.
     public init(_ value: Value) {
-        self.value = value
+        self.storage = value
     }
 
     /// Atomic in-place mutation. The closure receives the current value by

@@ -80,8 +80,16 @@ public final class PersistentProperty<Value: Codable & Sendable>: MutablePropert
     /// updates the in-memory value synchronously and schedules a flush to
     /// the underlying engine.
     public var value: Value {
-        didSet { scheduleFlush(value) }
+        get { storage }
+        set {
+            PropertyCommitScope.perform { storage = newValue }
+            scheduleFlush(newValue)
+        }
     }
+
+    /// Observation tracks this. Writes go through `value`, so they run inside
+    /// a commit scope and downstream properties can refresh synchronously.
+    private var storage: Value
 
     /// The most recent storage error, or `nil` if no error has occurred.
     /// Set on failed retrieve during init, and on failed store after any
@@ -112,7 +120,7 @@ public final class PersistentProperty<Value: Codable & Sendable>: MutablePropert
         } catch {
             initialError = error
         }
-        self.value = initialValue
+        self.storage = initialValue
         self.error = initialError
     }
 
